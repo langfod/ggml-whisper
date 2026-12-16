@@ -1,0 +1,133 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan-push-constants.h b/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index d3d2d0dba3..b867d488d2 100644
+--- a/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -735,8 +735,10 @@ struct vk_op_conv_transpose_1d_push_constants {
+ };
+ 
+ struct vk_op_snake_push_constants {
++    uint32_t ne;
+     uint32_t ne0;
+-    uint32_t ne1;
++    uint32_t ne0_mp;
++    uint32_t ne0_L;
+ };
+ 
+ struct vk_op_pool1d_push_constants {
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index f0b5442b4f..8232434963 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4350,9 +4350,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_out_prod_f32, "out_prod_f32", out_prod_f32_len, out_prod_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1);
+ 
+-    ggml_vk_create_pipeline(device, device->pipeline_snake_f32,  "snake_f32",  snake_f32_len,  snake_f32_data,  "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
+-    ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
+-    ggml_vk_create_pipeline(device, device->pipeline_snake_bf16, "snake_bf16", snake_bf16_len, snake_bf16_data, "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_snake_f32,  "snake_f32",  snake_f32_len,  snake_f32_data,  "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_snake_bf16, "snake_bf16", snake_bf16_len, snake_bf16_data, "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_pool1d_f32, "pool1d_f32", pool1d_f32_len, pool1d_f32_data, "main", 2, sizeof(vk_op_pool1d_push_constants), {1, 1, 1}, {512}, 1);
+     if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
+@@ -13975,11 +13975,11 @@ void ggml_vk_snake_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& sub
+     vk_subbuffer dst_buf   = ggml_vk_tensor_subbuffer(ctx, add);
+ 
+     vk_op_snake_push_constants pc{};
++    pc.ne  = static_cast<uint32_t>(ggml_nelements(x));
+     pc.ne0 = static_cast<uint32_t>(x->ne[0]);
+-    pc.ne1 = static_cast<uint32_t>(x->ne[1]);
++    init_fastdiv_values(pc.ne0, pc.ne0_mp, pc.ne0_L);
+ 
+-    std::array<uint32_t, 3> elements = { pc.ne0, pc.ne1, 1 };
+-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, a_buf, inv_b_buf, dst_buf }, pc, elements);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, a_buf, inv_b_buf, dst_buf }, pc, ggml_vk_nrows_elements(pc.ne));
+ }
+ 
+ void ggml_vk_pool_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+@@ -16262,14 +16262,13 @@ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgr
+     if (a->ne[0] != 1 || a->ne[1] != x->ne[1]) {
+         return false;
+     }
+-    // Dispatch is 2D over (ne0, ne1), so x and add must be 2D and a / inv_b
+-    // must collapse to [1, C, 1, 1]. Higher dims are not handled by the shader.
++    // The shader takes the channel of an element as idx / ne0, so x and add must be 2D and a / inv_b must collapse to [1, C, 1, 1].
++    // Higher dims are not handled by the shader.
+     if (x->ne[2]     != 1 || x->ne[3]     != 1) return false;
+     if (add->ne[2]   != 1 || add->ne[3]   != 1) return false;
+     if (a->ne[2]     != 1 || a->ne[3]     != 1) return false;
+     if (inv_b->ne[2] != 1 || inv_b->ne[3] != 1) return false;
+-    // Shader uses idx = i0 + i1 * ne0 and reads data_b[i1] / data_c[i1],
+-    // so every operand must be contiguous.
++    // Shader reads element idx and data_b[i1] / data_c[i1] with i1 = idx / ne0, so every operand must be contiguous.
+     if (!ggml_is_contiguous(x) || !ggml_is_contiguous(add) ||
+         !ggml_is_contiguous(a) || !ggml_is_contiguous(inv_b)) {
+         return false;
+diff --git a/src/ggml-vulkan/vulkan-shaders/snake.comp b/src/ggml-vulkan/vulkan-shaders/snake.comp
+index 8585538cbb..b1fb68fa7a 100644
+--- a/src/ggml-vulkan/vulkan-shaders/snake.comp
++++ b/src/ggml-vulkan/vulkan-shaders/snake.comp
+@@ -1,6 +1,7 @@
+ #version 450
+ 
+ #include "types.glsl"
++#include "utils.glsl"
+ 
+ // Fused snake activation: y = x + sin(b * x)^2 * c
+ //   data_a [ne0, ne1]   per element activation x    (A_TYPE)
+@@ -12,13 +13,19 @@ layout (binding = 1) readonly  buffer B {float  data_b[];};
+ layout (binding = 2) readonly  buffer C {float  data_c[];};
+ layout (binding = 3) writeonly buffer D {D_TYPE data_d[];};
+ 
+-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+ 
+ layout (push_constant) uniform parameter {
++    uint32_t ne;
+     uint32_t ne0;
+-    uint32_t ne1;
++    uint32_t ne0_mp;
++    uint32_t ne0_L;
+ } p;
+ 
++uint32_t get_idx() {
++    return gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
++}
++
+ // Load A_TYPE to float
+ float load_val(uint32_t idx) {
+ #if defined(DATA_A_BF16)
+@@ -38,11 +45,10 @@ void store_val(uint32_t idx, float v) {
+ }
+ 
+ void main() {
+-    const uint32_t i0 = gl_GlobalInvocationID.x;
+-    const uint32_t i1 = gl_GlobalInvocationID.y;
+-    if (i0 >= p.ne0 || i1 >= p.ne1) return;
++    const uint32_t idx = get_idx();
++    if (idx >= p.ne) return;
+ 
+-    const uint32_t idx = i0 + i1 * p.ne0;
++    const uint32_t i1 = fastdiv(idx, p.ne0_mp, p.ne0_L);
+     const float xi = load_val(idx);
+     const float s  = sin(data_b[i1] * xi);
+     store_val(idx, xi + s * s * data_c[i1]);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b07e1f6a3f..8dfffd09bc 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12400,11 +12400,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_snake_fuse(type, {1025,  13, 1, 1}));   // large prime, grid-stride
+         test_cases.emplace_back(new test_snake_fuse(type, { 128,  16, 1, 1}));   // power-of-two
+         test_cases.emplace_back(new test_snake_fuse(type, { 256, 192, 1, 1}));   // BigVGAN-ish
++        test_cases.emplace_back(new test_snake_fuse(type, {   3, 65537, 1, 1}));
+         // higher-rank shapes: matcher must reject fusion, fallback to naive chain
+         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 1}));   // ne[2] > 1
+         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 1, 2}));   // ne[3] > 1
+         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
+     }
++    test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32, {16776961, 1, 1, 1}));
+ 
+     // the fused op chains of the Inkling 2 graph
+     for (int64_t n_tokens : { 1, 3, 32 }) {

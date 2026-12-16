@@ -1,8 +1,13 @@
+# These 32-bit architectures have no built-in manifest platform identifier.
+if("vulkan" IN_LIST FEATURES AND VCPKG_TARGET_ARCHITECTURE MATCHES "^(armv7k|arm64_32|riscv32|loongarch32)$")
+    message(FATAL_ERROR "ggml[vulkan] requires a 64-bit target.")
+endif()
+
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO ggml-org/ggml
     REF v${VERSION}
-    SHA512 a5098169d420d84f93389f10a4d558651d38140d8cac88f6007156256e1b18987efb3767d384484c14bc42d00e583a3ee538bdbc1b714ce0c3d58de94dd4b614
+    SHA512 39a1c100b138ad34c4a7b2b38a3ca5e68877072555b5b663693b53aa10a4abc2889625143d16ada24cb5f8b69ccafa377aa8f7b0b443725c782d46f4a690631b
     HEAD_REF master
     PATCHES
         patches/cmake-config.diff
@@ -12,9 +17,21 @@ vcpkg_from_github(
         patches/vulkan-shaders-gen.diff
         patches/vulkan-queue-fetch.diff
         patches/fused_snake.diff
+        patches/cuda-fattn-mask-shared.diff
+        patches/cuda-conv2d-simt.diff
+        patches/vulkan-snake.diff
 )
         # cpu: add fused snake activation (mul -> sin -> sqr -> mul -> add)
-        # https://github.com/ggml-org/ggml/commit/210138933b22221ced02943b7b6e4308610ab530
+        # https://github.com/ServeurpersoCom/ggml/commit/50e7934d92f398c8c1167f2aa62a0212c5de18da
+
+        # cuda: flash-attn mask lookup for a mask shared across Q sequences
+        # https://github.com/ServeurpersoCom/ggml/commit/362e2f3bb6331d8387a0f13f0f67a7f7743bdcc3
+
+        # cuda: conv2d uses SIMT whenever no MMA path is available
+        # https://github.com/ServeurpersoCom/ggml/commit/e6b59ff2f127a23b775cb4c3d7e373c131e3aa56
+
+        # vulkan: snake dispatches over flat element index with fastdiv channel lookup
+        # https://github.com/ServeurpersoCom/ggml/commit/9b044a1dabb929ba14444fab3fdff5ddebe067ee
 
 vcpkg_replace_string("${SOURCE_PATH}/src/ggml-cpu/CMakeLists.txt"
     "target_compile_options(\${GGML_CPU_FEATS_NAME} PRIVATE -fno-lto)"
@@ -78,6 +95,7 @@ vcpkg_cmake_configure(
     OPTIONS
         -DGGML_STATIC=${GGML_STATIC}
         -DGGML_CCACHE=OFF
+        -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF
         -DGGML_BUILD_NUMBER=1
         -DGGML_BUILD_TESTS=OFF
         -DGGML_BUILD_EXAMPLES=OFF
