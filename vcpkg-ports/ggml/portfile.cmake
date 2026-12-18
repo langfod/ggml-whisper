@@ -1,8 +1,13 @@
+# These 32-bit architectures have no built-in manifest platform identifier.
+if("vulkan" IN_LIST FEATURES AND VCPKG_TARGET_ARCHITECTURE MATCHES "^(armv7k|arm64_32|riscv32|loongarch32)$")
+    message(FATAL_ERROR "ggml[vulkan] requires a 64-bit target.")
+endif()
+
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO ggml-org/ggml
     REF v${VERSION}
-    SHA512 a5098169d420d84f93389f10a4d558651d38140d8cac88f6007156256e1b18987efb3767d384484c14bc42d00e583a3ee538bdbc1b714ce0c3d58de94dd4b614
+    SHA512 cf1f9734a45567683de6620eff59ed230ba39c67bbb1e51891bb913b33240d4ad5703a5d9bc2d34ba2df6467bbfab2503e41f4fe69d3243bd2026390c42c5273
     HEAD_REF master
     PATCHES
         patches/cmake-config.diff
@@ -12,9 +17,30 @@ vcpkg_from_github(
         patches/vulkan-shaders-gen.diff
         patches/vulkan-queue-fetch.diff
         patches/fused_snake.diff
+        patches/cuda-conv2d-simt.diff
+        patches/vulkan-snake.diff
+        patches/cuda-shared-memory-limit.diff
 )
         # cpu: add fused snake activation (mul -> sin -> sqr -> mul -> add)
-        # https://github.com/ggml-org/ggml/commit/210138933b22221ced02943b7b6e4308610ab530
+        # https://github.com/ServeurpersoCom/ggml/commit/50e7934d92f398c8c1167f2aa62a0212c5de18da
+
+        # cuda: conv2d uses SIMT whenever no MMA path is available - merged upstream in 1.3.0
+        # https://github.com/ServeurpersoCom/ggml/commit/e6b59ff2f127a23b775cb4c3d7e373c131e3aa56
+        # remaining delta (cuda-conv2d-simt.diff): NVIDIA without MMA stages the input as F32 (F16 kernels only) to keep the direct kernel's range
+
+        # vulkan: snake dispatches over flat element index with fastdiv channel lookup
+        # https://github.com/ServeurpersoCom/ggml/commit/9b044a1dabb929ba14444fab3fdff5ddebe067ee
+
+        # vulkan-shaders-gen.diff: 1.3.0 compiles shaders at runtime with an embedded shaderc that it fetches at configure time;
+        # use the vcpkg shaderc port instead and keep using the prebuilt host vulkan-shaders-gen
+
+        # cuda-shared-memory-limit.diff: CUDA_SET_SHARED_MEMORY_LIMIT no longer aborts when the driver refuses the opt-in
+        # maximum with cudaErrorInvalidValue (it does with NVIDIA's DLSS NR, nvngx_dlssnr.dll, in the process): it sets the
+        # exact largest limit the driver takes, once per kernel and device under a lock (a plain call: MSVC cannot resolve a
+        # template kernel through a lambda), logs the refusal, and returns the limit the kernel has; any other error still
+        # aborts as CUDA_CHECK does. softmax and cross-entropy launch their low-shared kernels when a launch needs more,
+        # mm_ids sizes its store by it; mmq and mmq-few, which have no smaller launch, abort naming the kernel
+        # (CUDA_REQUIRE_SHARED_MEMORY_LIMIT)
 
 vcpkg_replace_string("${SOURCE_PATH}/src/ggml-cpu/CMakeLists.txt"
     "target_compile_options(\${GGML_CPU_FEATS_NAME} PRIVATE -fno-lto)"
@@ -66,7 +92,6 @@ endif()
 
 if("vulkan" IN_LIST FEATURES AND VCPKG_CROSSCOMPILING)
     list(APPEND FEATURE_OPTIONS
-        "-DVulkan_GLSLC_EXECUTABLE=${CURRENT_HOST_INSTALLED_DIR}/tools/shaderc/glslc${VCPKG_HOST_EXECUTABLE_SUFFIX}"
         "-DVULKAN_SHADERS_GEN_EXECUTABLE=${CURRENT_HOST_INSTALLED_DIR}/tools/${PORT}/vulkan-shaders-gen${VCPKG_HOST_EXECUTABLE_SUFFIX}"
     )
 endif()
@@ -78,6 +103,7 @@ vcpkg_cmake_configure(
     OPTIONS
         -DGGML_STATIC=${GGML_STATIC}
         -DGGML_CCACHE=OFF
+        -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF
         -DGGML_BUILD_NUMBER=1
         -DGGML_BUILD_TESTS=OFF
         -DGGML_BUILD_EXAMPLES=OFF

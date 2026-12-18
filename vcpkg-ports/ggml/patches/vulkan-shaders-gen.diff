@@ -1,26 +1,51 @@
 diff --git a/src/ggml-vulkan/CMakeLists.txt b/src/ggml-vulkan/CMakeLists.txt
-index 31da201..221891d 100644
+index 2d4f476..92d5c19 100644
 --- a/src/ggml-vulkan/CMakeLists.txt
 +++ b/src/ggml-vulkan/CMakeLists.txt
-@@ -153,6 +153,12 @@ if (Vulkan_FOUND)
-         target_link_libraries(ggml-vulkan PRIVATE ggml-cpu)
-     endif()
+@@ -15,8 +15,8 @@ if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+     string(APPEND CMAKE_CXX_FLAGS " -D_ITERATOR_DEBUG_LEVEL=0")
+ endif()
  
-+    if(DEFINED VULKAN_SHADERS_GEN_EXECUTABLE)
-+        add_executable(vulkan-shaders-gen IMPORTED)
-+        set_target_properties(vulkan-shaders-gen PROPERTIES IMPORTED_LOCATION "${VULKAN_SHADERS_GEN_EXECUTABLE}")
-+    elseif(1)
-+        add_subdirectory(vulkan-shaders)
-+    elseif(0)
-     # Set up toolchain for host compilation whether cross-compiling or not
-     if (CMAKE_CROSSCOMPILING)
-         if (GGML_VULKAN_SHADERS_GEN_TOOLCHAIN)
-@@ -202,6 +208,8 @@ if (Vulkan_FOUND)
-     set (_ggml_vk_host_suffix $<IF:$<STREQUAL:${CMAKE_HOST_SYSTEM_NAME},Windows>,.exe,>)
-     set (_ggml_vk_genshaders_dir "${CMAKE_BINARY_DIR}/$<CONFIG>")
-     set (_ggml_vk_genshaders_cmd "${_ggml_vk_genshaders_dir}/vulkan-shaders-gen${_ggml_vk_host_suffix}")
-+    endif()
-+    set (_ggml_vk_genshaders_cmd "vulkan-shaders-gen")
-     set (_ggml_vk_header     "${CMAKE_CURRENT_BINARY_DIR}/ggml-vulkan-shaders.hpp")
-     set (_ggml_vk_input_dir  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders")
-     set (_ggml_vk_output_dir "${CMAKE_CURRENT_BINARY_DIR}/vulkan-shaders.spv")
+-include(cmake/shaderc.cmake)
+-ggml_vk_add_shaderc()
++find_package(unofficial-shaderc CONFIG REQUIRED)
++find_package(SPIRV-Headers CONFIG REQUIRED)
+ 
+ if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+     # Parallel build object files
+@@ -88,6 +88,12 @@ if (GGML_VULKAN_RUN_TESTS)
+     target_link_libraries(ggml-vulkan PRIVATE ggml-cpu)
+ endif()
+ 
++if(DEFINED VULKAN_SHADERS_GEN_EXECUTABLE)
++    add_executable(vulkan-shaders-gen IMPORTED)
++    set_target_properties(vulkan-shaders-gen PROPERTIES IMPORTED_LOCATION "${VULKAN_SHADERS_GEN_EXECUTABLE}")
++elseif(1)
++    add_subdirectory(vulkan-shaders)
++elseif(0)
+ # Set up toolchain for host compilation whether cross-compiling or not
+ if (CMAKE_CROSSCOMPILING)
+     if (GGML_VULKAN_SHADERS_GEN_TOOLCHAIN)
+@@ -138,6 +144,8 @@ ExternalProject_Add(
+ set (_ggml_vk_host_suffix $<IF:$<STREQUAL:${CMAKE_HOST_SYSTEM_NAME},Windows>,.exe,>)
+ set (_ggml_vk_genshaders_dir "${CMAKE_BINARY_DIR}/$<CONFIG>")
+ set (_ggml_vk_genshaders_cmd "${_ggml_vk_genshaders_dir}/vulkan-shaders-gen${_ggml_vk_host_suffix}")
++endif()
++set (_ggml_vk_genshaders_cmd "vulkan-shaders-gen")
+ set (_ggml_vk_header     "${CMAKE_CURRENT_BINARY_DIR}/ggml-vulkan-shaders.hpp")
+ set (_ggml_vk_input_dir  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders")
+ 
+@@ -180,11 +188,11 @@ if (GGML_VULKAN_SHADERC_SHARED)
+     add_library(ggml-vulkan-shaderc SHARED ggml-vulkan-shaderc.cpp ${sources})
+     target_compile_definitions(ggml-vulkan-shaderc PRIVATE GGML_VK_SHADERC_BUILD PUBLIC GGML_VK_SHADERC_SHARED)
+     set_target_properties(ggml-vulkan-shaderc PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+-    target_link_libraries(ggml-vulkan-shaderc PRIVATE ggml-vulkan::shaderc)
++    target_link_libraries(ggml-vulkan-shaderc PRIVATE unofficial::shaderc::shaderc SPIRV-Headers::SPIRV-Headers)
+     target_link_libraries(ggml-vulkan PRIVATE ggml-vulkan-shaderc)
+     install(TARGETS ggml-vulkan-shaderc EXPORT ggml-vulkan-shaderc-targets)
+     install(EXPORT ggml-vulkan-shaderc-targets NAMESPACE ggml:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ggml)
+ else()
+     target_sources(ggml-vulkan PRIVATE ggml-vulkan-shaderc.cpp ${sources})
+-    target_link_libraries(ggml-vulkan PRIVATE ggml-vulkan::shaderc)
++    target_link_libraries(ggml-vulkan PRIVATE unofficial::shaderc::shaderc SPIRV-Headers::SPIRV-Headers)
+ endif()

@@ -1,0 +1,246 @@
+--- a/src/ggml-cuda/common.cuh
++++ b/src/ggml-cuda/common.cuh
+@@ -10,6 +10,9 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <map>
++#include <mutex>
++#include <utility>
+ 
+ #if defined(GGML_USE_HIP)
+ #define GGML_COMMON_DECL_HIP
+@@ -157,23 +160,106 @@
+ 
+ #define CUDA_CHECK(err) CUDA_CHECK_GEN(err, cudaSuccess, cudaGetErrorString)
+ 
++// CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes) raises a kernel's dynamic shared memory limit to nbytes and is the
++// limit the kernel has on the current device, which a launcher compares with what a launch needs: it can be less
++// than nbytes (below). A launcher with no launch that needs less uses CUDA_REQUIRE_SHARED_MEMORY_LIMIT instead.
+ #if !defined(GGML_USE_HIP)
+-#    define CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes)                                                       \
+-        do {                                                                                                   \
+-            static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = { false };                         \
+-            const int   id                                                = ggml_cuda_get_device();            \
+-            if (!shared_memory_limit_raised[id]) {                                                             \
+-                CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes)); \
+-                shared_memory_limit_raised[id] = true;                                                         \
+-            }                                                                                                  \
+-        } while (0)
++// Sets kernel's limit to nbytes on device, once: the limits are kept per kernel and device under one lock, so two
++// threads (or two call sites of one kernel) never search at the same time, and a limit is never lowered. The driver
++// can refuse a limit it takes in another process: with NVIDIA's DLSS NR (nvngx_dlssnr.dll) loaded in the process,
++// cudaFuncSetAttribute answers the opt-in maximum with cudaErrorInvalidValue. That refusal alone is not fatal: the
++// exact largest limit the driver takes between the kernel's current one and nbytes is set instead, and the refusal
++// is logged. Any other error (no image for the device, an error left by an earlier launch) aborts as CUDA_CHECK
++// does, here or during the search. Returns the kernel's limit.
++// kernel is typed, as cudaFuncSetAttribute's own template takes it: a template kernel with a dependent argument
++// converts to a function pointer but not to a void *. The macro below is a plain call: a lambda around a template-id
++// that depends on the enclosing template (as softmax.cu's launcher has) is not resolved by MSVC.
++template <typename K>
++static size_t ggml_cuda_set_shared_memory_limit(K * kernel, const size_t nbytes, const char * name, const int device) {
++    struct kernel_limit {
++        size_t limit;
++        bool   refused; // the driver refused more than limit
++    };
++    static std::mutex                                           mutex;
++    static std::map<std::pair<const void *, int>, kernel_limit> limits;
++    std::lock_guard<std::mutex> lock(mutex);
++
++    const auto key   = std::make_pair(reinterpret_cast<const void *>(kernel), device);
++    const auto known = limits.find(key);
++    if (known != limits.end() && (nbytes <= known->second.limit || known->second.refused)) {
++        return known->second.limit;
++    }
++
++    const cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nbytes);
++    if (err == cudaSuccess) {
++        limits[key] = { nbytes, false };
++        return nbytes;
++    }
++#if defined(GGML_USE_MUSA)
++    ggml_cuda_error("cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes)", __func__,
++                    __FILE__, __LINE__, cudaGetErrorString(err));
++    return nbytes;
+ #else
++    if (err != cudaErrorInvalidValue) {
++        ggml_cuda_error("cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes)", __func__,
++                        __FILE__, __LINE__, cudaGetErrorString(err));
++    }
++    (void) cudaGetLastError(); // the refusal is not sticky: cleared so the next launch's check does not report it
++
++    cudaFuncAttributes attr     = {};
++    const cudaError_t  attr_err = cudaFuncGetAttributes(&attr, kernel);
++    int optin    = 0;
++    int reserved = 0;
++    (void) cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
++    (void) cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device);
++    (void) cudaGetLastError();
++
++    // lo is a limit the kernel has (its current one), hi one the driver refused; the search ends at the exact ceiling.
++    size_t lo = attr_err == cudaSuccess ? (size_t) attr.maxDynamicSharedSizeBytes : 0;
++    size_t hi = nbytes;
++    while (hi - lo > 1) {
++        const size_t      mid     = lo + (hi - lo) / 2;
++        const cudaError_t mid_err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mid);
++        if (mid_err == cudaSuccess) {
++            lo = mid;
++        } else if (mid_err == cudaErrorInvalidValue) {
++            (void) cudaGetLastError();
++            hi = mid;
++        } else {
++            ggml_cuda_error("cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, mid)", __func__,
++                            __FILE__, __LINE__, cudaGetErrorString(mid_err));
++        }
++    }
++    limits[key] = { lo, true };
++
++    GGML_LOG_WARN("%s: device %d refused a dynamic shared memory limit of %zu bytes for %s (%s); kernel: static %zu, "
++                  "max dynamic %d, binary %d, ptx %d (attributes: %s); device: opt-in %d, reserved %d; the kernel's "
++                  "limit is now %zu bytes\n",
++                  __func__, device, nbytes, name, cudaGetErrorString(err), (size_t) attr.sharedSizeBytes,
++                  attr.maxDynamicSharedSizeBytes, attr.binaryVersion, attr.ptxVersion, cudaGetErrorString(attr_err),
++                  optin, reserved, lo);
++    return lo;
++#endif // defined(GGML_USE_MUSA)
++}
++
+ #    define CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes) \
+-        do {                                             \
+-            GGML_UNUSED(nbytes);                         \
+-        } while (0)
++        ggml_cuda_set_shared_memory_limit(kernel, (nbytes), #kernel, ggml_cuda_get_device())
++#else
++// HIP sets no limit: smpbo is the device's per-block shared memory, which every kernel has.
++#    define CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes) ((size_t) (nbytes))
+ #endif // !defined(GGML_USE_HIP)
+ 
++// For a launch with no variant that needs less shared memory: aborts, naming the kernel, when it got less than nbytes.
++static void ggml_cuda_require_shared_memory_limit(const size_t limit, const size_t nbytes, const char * name) {
++    if (limit < nbytes) {
++        GGML_ABORT("%s: %s needs %zu bytes of dynamic shared memory and the driver allows it %zu (see the warning "
++                   "above); it has no launch that needs less", __func__, name, nbytes, limit);
++    }
++}
++
++#define CUDA_REQUIRE_SHARED_MEMORY_LIMIT(kernel, nbytes) \
++    ggml_cuda_require_shared_memory_limit(CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes), (size_t) (nbytes), #kernel)
++
+ #if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA)
+ #define GGML_CUDA_ASSUME(x) __builtin_assume(x)
+ #else
+--- a/src/ggml-cuda/cross-entropy-loss.cu
++++ b/src/ggml-cuda/cross-entropy-loss.cu
+@@ -123,8 +123,8 @@
+ 
+     ggml_cuda_pool_alloc<float> dst_tmp(pool, blocks_num.x);
+ 
+-    if (nbytes_shared <= smpbo) {
+-        CUDA_SET_SHARED_MEMORY_LIMIT((cross_entropy_loss_f32<true>), smpbo);
++    // A kernel can get less than smpbo (CUDA_SET_SHARED_MEMORY_LIMIT); the kernel without shared memory runs then.
++    if (nbytes_shared <= smpbo && CUDA_SET_SHARED_MEMORY_LIMIT((cross_entropy_loss_f32<true>), smpbo) >= nbytes_shared) {
+         cross_entropy_loss_f32<true><<<blocks_num, blocks_dim, nbytes_shared, stream>>>(src0_d, src1_d, dst_tmp.ptr, ne00, nrows);
+     } else {
+         cross_entropy_loss_f32<false><<<blocks_num, blocks_dim, 0, stream>>>(src0_d, src1_d, dst_tmp.ptr, ne00, nrows);
+@@ -169,8 +169,8 @@
+     const int    id    = ggml_cuda_get_device();
+     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+ 
+-    if (nbytes_shared <= smpbo) {
+-        CUDA_SET_SHARED_MEMORY_LIMIT((cross_entropy_loss_back_f32<true>), smpbo);
++    // A kernel can get less than smpbo (CUDA_SET_SHARED_MEMORY_LIMIT); the kernel without shared memory runs then.
++    if (nbytes_shared <= smpbo && CUDA_SET_SHARED_MEMORY_LIMIT((cross_entropy_loss_back_f32<true>), smpbo) >= nbytes_shared) {
+         cross_entropy_loss_back_f32<true><<<blocks_num, blocks_dim, nbytes_shared, stream>>>(grad_d, src0f_d, src1f_d, dst_d, ne00);
+     } else {
+         cross_entropy_loss_back_f32<false><<<blocks_num, blocks_dim, 0, stream>>>(grad_d, src0f_d, src1f_d, dst_d, ne00);
+--- a/src/ggml-cuda/mmid.cu
++++ b/src/ggml-cuda/mmid.cu
+@@ -277,8 +277,9 @@
+ 
+     const int id = ggml_cuda_get_device();
+     const int warp_size = ggml_cuda_info().devices[id].warp_size;
+-    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+-    CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper<n_expert_used_template, type_dst>), smpbo);
++    // The limit the kernel got, which can be less than the device's smpbo: the store below is sized from it.
++    const size_t smpbo = CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper<n_expert_used_template, type_dst>),
++                                                      ggml_cuda_info().devices[id].smpbo);
+ 
+     const uint3 tile_width_fd = init_fastdiv_values(tile_width);
+ 
+--- a/src/ggml-cuda/mmq-few.cu
++++ b/src/ggml-cuda/mmq-few.cu
+@@ -1330,7 +1330,7 @@
+ 
+     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+     const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
+-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
++    CUDA_REQUIRE_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
+ 
+     const bool x_is_constant = mmq_few_is_constant(src0);
+ 
+--- a/src/ggml-cuda/mmq.cuh
++++ b/src/ggml-cuda/mmq.cuh
+@@ -1036,7 +1036,7 @@
+ 
+     const dim3 block_dims(warp_size, nwarps, 1);
+ 
+-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion>), nbytes_shared);
++    CUDA_REQUIRE_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion>), nbytes_shared);
+ 
+     const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
+     const int nti   = (args.nrows_x + I_dst - 1) / I_dst;
+@@ -1094,7 +1094,7 @@
+ 
+     if (force_tiling) {
+         GGML_ASSERT(nti <= 65535);
+-        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
++        CUDA_REQUIRE_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
+         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+@@ -1147,7 +1147,7 @@
+ #endif
+     if constexpr (has_gb10 && !has_fusion && J == 128) {
+         if (iter_order == MMQ_ITER_ORDER_JIWZ) {
+-            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ>), nbytes_shared);
++            CUDA_REQUIRE_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ>), nbytes_shared);
+             kernel = mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ>;
+         }
+     }
+--- a/src/ggml-cuda/softmax.cu
++++ b/src/ggml-cuda/softmax.cu
+@@ -399,12 +399,21 @@
+     const int id       = ggml_cuda_get_device();
+     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+ 
++    // A kernel can get less than smpbo (CUDA_SET_SHARED_MEMORY_LIMIT): a launch that needs more than its kernel got
++    // runs without the shared row cache instead.
++    auto launch_low_shared = [=]() {
++        soft_max_f32<false, 0, 0><<<block_nums, block_dims, WARP_SIZE*sizeof(float), stream>>>(x, mask, sinks, dst, p);
++    };
++
+     auto launch_kernel = [=](auto I) -> bool {
+         constexpr int ncols = decltype(I)::value;
+         constexpr int block = (ncols > 1024 ? 1024 : ncols);
+ 
+         if (p.ncols == ncols) {
+-            CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, ncols, block, T>), smpbo);
++            if (CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, ncols, block, T>), smpbo) < nbytes_shared) {
++                launch_low_shared();
++                return true;
++            }
+             soft_max_f32<true, ncols, block><<<block_nums, block_dims, nbytes_shared, stream>>>
+                 (x, mask, sinks, dst, p);
+             return true;
+@@ -418,7 +427,10 @@
+     }
+ 
+     //default case
+-    CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, 0, 0, T>), smpbo);
++    if (CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, 0, 0, T>), smpbo) < nbytes_shared) {
++        launch_low_shared();
++        return;
++    }
+     soft_max_f32<true, 0, 0><<<block_nums, block_dims, nbytes_shared, stream>>>(x, mask, sinks, dst, p);
+ }
+ 
